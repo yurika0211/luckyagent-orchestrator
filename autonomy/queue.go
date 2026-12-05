@@ -77,6 +77,8 @@ const (
 	TaskReady      TaskState = "ready"
 	TaskInProgress TaskState = "in_progress"
 	TaskBlocked    TaskState = "blocked"
+	TaskSuspended  TaskState = "suspended"
+	TaskExpired    TaskState = "expired"
 	TaskDone       TaskState = "done"
 )
 
@@ -90,32 +92,35 @@ type QueueTask struct {
 	FirstStartedAt     time.Time `json:"first_started_at,omitempty"`
 	// ExecutedNanos is active worker time; queue waits, backoff, and blocked
 	// periods are intentionally excluded from the total execution budget.
-	ExecutedNanos      int64             `json:"executed_nanos,omitempty"`
-	LeaseOwner         string            `json:"lease_owner,omitempty"`
-	LeaseExpiresAt     time.Time         `json:"lease_expires_at,omitempty"`
-	LastHeartbeatAt    time.Time         `json:"last_heartbeat_at,omitempty"`
-	NextRunAt          time.Time         `json:"next_run_at,omitempty"`
-	CheckpointAt       time.Time         `json:"checkpoint_at,omitempty"`
-	Checkpoint         json.RawMessage   `json:"checkpoint,omitempty"`
-	Operations         []Operation       `json:"operations,omitempty"`
-	AcceptanceCriteria []string          `json:"acceptance_criteria,omitempty"`
-	Verified           bool              `json:"verified,omitempty"`
-	Verification       string            `json:"verification,omitempty"`
-	ID                 string            `json:"id"`
-	Title              string            `json:"title"`
-	Description        string            `json:"description,omitempty"`
-	Priority           TaskPriority      `json:"priority"`
-	State              TaskState         `json:"state"`
-	AssignedTo         string            `json:"assigned_to,omitempty"` // worker ID
-	BlockReason        string            `json:"block_reason,omitempty"`
-	Result             string            `json:"result,omitempty"`
-	Error              string            `json:"error,omitempty"`
-	Tags               []string          `json:"tags,omitempty"`
-	Metadata           map[string]string `json:"metadata,omitempty"`
-	CreatedAt          time.Time         `json:"created_at"`
-	UpdatedAt          time.Time         `json:"updated_at,omitempty"`
-	StartedAt          time.Time         `json:"started_at,omitempty"`
-	CompletedAt        time.Time         `json:"completed_at,omitempty"`
+	ExecutedNanos       int64             `json:"executed_nanos,omitempty"`
+	LeaseOwner          string            `json:"lease_owner,omitempty"`
+	LeaseExpiresAt      time.Time         `json:"lease_expires_at,omitempty"`
+	LastHeartbeatAt     time.Time         `json:"last_heartbeat_at,omitempty"`
+	NextRunAt           time.Time         `json:"next_run_at,omitempty"`
+	CheckpointAt        time.Time         `json:"checkpoint_at,omitempty"`
+	Checkpoint          json.RawMessage   `json:"checkpoint,omitempty"`
+	Operations          []Operation       `json:"operations,omitempty"`
+	AcceptanceCriteria  []string          `json:"acceptance_criteria,omitempty"`
+	Verified            bool              `json:"verified,omitempty"`
+	Verification        string            `json:"verification,omitempty"`
+	ID                  string            `json:"id"`
+	Title               string            `json:"title"`
+	Description         string            `json:"description,omitempty"`
+	Priority            TaskPriority      `json:"priority"`
+	State               TaskState         `json:"state"`
+	AssignedTo          string            `json:"assigned_to,omitempty"` // worker ID
+	BlockReason         string            `json:"block_reason,omitempty"`
+	PauseReason         string            `json:"pause_reason,omitempty"`
+	IntentSeq           int64             `json:"intent_seq,omitempty"`
+	ExecutionGeneration int64             `json:"execution_generation,omitempty"`
+	Result              string            `json:"result,omitempty"`
+	Error               string            `json:"error,omitempty"`
+	Tags                []string          `json:"tags,omitempty"`
+	Metadata            map[string]string `json:"metadata,omitempty"`
+	CreatedAt           time.Time         `json:"created_at"`
+	UpdatedAt           time.Time         `json:"updated_at,omitempty"`
+	StartedAt           time.Time         `json:"started_at,omitempty"`
+	CompletedAt         time.Time         `json:"completed_at,omitempty"`
 }
 
 // TaskQueue is a concurrent-safe, persistent task queue.
@@ -576,6 +581,13 @@ func (q *TaskQueue) EnablePersistence(path string) (int, error) {
 			task.LastHeartbeatAt = time.Time{}
 			task.StartedAt = time.Time{}
 			task.Error = strings.TrimSpace(joinNonEmpty(task.Error, "restored from interrupted autonomy run"))
+		}
+		if task.State == TaskSuspended || task.State == TaskExpired {
+			task.AssignedTo = ""
+			task.LeaseOwner = ""
+			task.LeaseExpiresAt = time.Time{}
+			task.LastHeartbeatAt = time.Time{}
+			task.StartedAt = time.Time{}
 		}
 		q.tasks[task.ID] = &task
 		if n := parseTaskNumericID(task.ID); n > maxID {
