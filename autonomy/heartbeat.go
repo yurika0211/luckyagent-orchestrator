@@ -509,6 +509,7 @@ func (ak *AutonomyKit) Status() AutonomyStatus {
 	ak.mu.RUnlock()
 
 	ready, inProgress, blocked, done := ak.queue.Stats()
+	suspended, expired := ak.queue.ProactiveStats()
 	poolStats := ak.pool.Stats()
 
 	return AutonomyStatus{
@@ -516,6 +517,8 @@ func (ak *AutonomyKit) Status() AutonomyStatus {
 		QueueReady:      ready,
 		QueueInProgress: inProgress,
 		QueueBlocked:    blocked,
+		QueueSuspended:  suspended,
+		QueueExpired:    expired,
 		QueueDone:       done,
 		PoolStats:       poolStats,
 		LastHeartbeat:   ak.heartbeat.LastBeat(),
@@ -531,6 +534,8 @@ type AutonomyStatus struct {
 	QueueReady      int       `json:"queue_ready"`
 	QueueInProgress int       `json:"queue_in_progress"`
 	QueueBlocked    int       `json:"queue_blocked"`
+	QueueSuspended  int       `json:"queue_suspended,omitempty"`
+	QueueExpired    int       `json:"queue_expired,omitempty"`
 	QueueDone       int       `json:"queue_done"`
 	PoolStats       PoolStats `json:"pool_stats"`
 	LastHeartbeat   time.Time `json:"last_heartbeat"`

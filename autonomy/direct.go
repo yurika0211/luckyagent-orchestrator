@@ -69,5 +69,12 @@ func (q *TaskQueue) ClaimTask(taskID, owner string) (*QueueTask, error) {
 // Finish records the result of a caller-owned attempt using the same lease and
 // completion checks as a worker. Cancellation never starts a successor itself.
 func (e *Execution) Finish(result *WorkerResult, canceled bool) error {
-	return e.queue.finishAttempt(&QueueTask{ID: e.taskID, Attempts: e.attempt}, result, canceled)
+	if e == nil || e.queue == nil {
+		return ErrStaleExecution
+	}
+	return e.queue.finishAttempt(&QueueTask{
+		ID:                  e.taskID,
+		Attempts:            e.attempt,
+		ExecutionGeneration: e.generation,
+	}, result, canceled)
 }

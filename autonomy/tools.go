@@ -69,6 +69,7 @@ func (td *ToolDefinitions) HandleQueueAdd(args map[string]any) (string, error) {
 		return "", err
 	}
 	ready, inProgress, blocked, done := td.kit.Queue().Stats()
+	suspended, expired := td.kit.Queue().ProactiveStats()
 
 	result, _ := json.Marshal(map[string]any{
 		"ok":                   true,
@@ -87,6 +88,8 @@ func (td *ToolDefinitions) HandleQueueAdd(args map[string]any) (string, error) {
 		"queue_ready":          ready,
 		"queue_in_progress":    inProgress,
 		"queue_blocked":        blocked,
+		"queue_suspended":      suspended,
+		"queue_expired":        expired,
 		"queue_done":           done,
 		"worker_count":         safeWorkerCount(td.kit),
 		"message":              fmt.Sprintf("Task '%s' added to queue with %s priority", title, priority),
@@ -109,6 +112,7 @@ func (td *ToolDefinitions) HandleQueueList(args map[string]any) (string, error) 
 
 	// Summarize for LLM consumption
 	ready, inProgress, blocked, done := td.kit.Queue().Stats()
+	suspended, expired := td.kit.Queue().ProactiveStats()
 
 	var items []map[string]any
 	for _, t := range tasks {
@@ -142,6 +146,15 @@ func (td *ToolDefinitions) HandleQueueList(args map[string]any) (string, error) 
 		if t.BlockReason != "" {
 			item["block_reason"] = truncateToolText(t.BlockReason, 1200)
 		}
+		if t.PauseReason != "" {
+			item["pause_reason"] = truncateToolText(t.PauseReason, 1200)
+		}
+		if t.IntentSeq > 0 {
+			item["intent_seq"] = t.IntentSeq
+		}
+		if t.ExecutionGeneration > 0 {
+			item["execution_generation"] = t.ExecutionGeneration
+		}
 		if !t.CreatedAt.IsZero() {
 			item["created_at"] = t.CreatedAt
 		}
@@ -163,6 +176,8 @@ func (td *ToolDefinitions) HandleQueueList(args map[string]any) (string, error) 
 		"ready":        ready,
 		"in_progress":  inProgress,
 		"blocked":      blocked,
+		"suspended":    suspended,
+		"expired":      expired,
 		"done":         done,
 	})
 
@@ -219,6 +234,15 @@ func (td *ToolDefinitions) HandleReport(args map[string]any) (string, error) {
 		}
 		if t.BlockReason != "" {
 			item["block_reason"] = truncateToolText(t.BlockReason, 4000)
+		}
+		if t.PauseReason != "" {
+			item["pause_reason"] = truncateToolText(t.PauseReason, 4000)
+		}
+		if t.IntentSeq > 0 {
+			item["intent_seq"] = t.IntentSeq
+		}
+		if t.ExecutionGeneration > 0 {
+			item["execution_generation"] = t.ExecutionGeneration
 		}
 		items = append(items, item)
 	}
@@ -428,6 +452,8 @@ func (td *ToolDefinitions) HandleStatus(args map[string]any) (string, error) {
 		"queue_ready":       status.QueueReady,
 		"queue_in_progress": status.QueueInProgress,
 		"queue_blocked":     status.QueueBlocked,
+		"queue_suspended":   status.QueueSuspended,
+		"queue_expired":     status.QueueExpired,
 		"queue_done":        status.QueueDone,
 		"pool_stats":        status.PoolStats,
 		"last_heartbeat":    status.LastHeartbeat,

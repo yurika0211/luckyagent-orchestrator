@@ -368,6 +368,12 @@ func DefaultPoolConfig() PoolConfig {
 //   - Channel-based communication eliminates lock contention
 //   - Backpressure via buffered task channel
 //   - Graceful shutdown with context cancellation
+type taskCancelHandle struct {
+	attempt    int
+	generation int64
+	cancel     context.CancelFunc
+}
+
 type WorkerPool struct {
 	config   PoolConfig
 	executor AgentExecutor
@@ -380,7 +386,7 @@ type WorkerPool struct {
 	stopCh      chan struct{}
 	wg          sync.WaitGroup
 	stopping    bool
-	taskCancels map[string]context.CancelFunc
+	taskCancels map[string]taskCancelHandle
 
 	// Results channel — non-blocking, consumers drain at their pace
 	results chan *WorkerResult
@@ -421,7 +427,7 @@ func NewWorkerPool(cfg PoolConfig, executor AgentExecutor, queue *TaskQueue) *Wo
 		workers:     make(map[string]*Worker),
 		stopCh:      make(chan struct{}),
 		results:     make(chan *WorkerResult, cfg.QueueBuffer),
-		taskCancels: make(map[string]context.CancelFunc),
+		taskCancels: make(map[string]taskCancelHandle),
 	}
 }
 
@@ -616,12 +622,23 @@ func (p *WorkerPool) executeTask(ctx context.Context, w *Worker, task *QueueTask
 	// claim; waiting between slices must never shorten a fresh slice.
 	taskCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	handle := taskCancelHandle{
+		attempt:    task.Attempts,
+		generation: task.ExecutionGeneration,
+		cancel:     cancel,
+	}
 	p.mu.Lock()
-	p.taskCancels[task.ID] = cancel
+	p.taskCancels[task.ID] = handle
 	stopCh := p.stopCh
 	p.mu.Unlock()
-	defer func() { p.mu.Lock(); delete(p.taskCancels, task.ID); p.mu.Unlock() }()
-	if current, ok := p.queue.Get(task.ID); !ok || current.State != TaskInProgress || current.Attempts != task.Attempts {
+	defer func() {
+		p.mu.Lock()
+		if current, ok := p.taskCancels[task.ID]; ok && current.attempt == handle.attempt && current.generation == handle.generation {
+			delete(p.taskCancels, task.ID)
+		}
+		p.mu.Unlock()
+	}()
+	if current, ok := p.queue.Get(task.ID); !ok || current.State != TaskInProgress || current.Attempts != task.Attempts || current.ExecutionGeneration != task.ExecutionGeneration {
 		return
 	}
 	go func() {
@@ -663,26 +680,51 @@ func (p *WorkerPool) executeTask(ctx context.Context, w *Worker, task *QueueTask
 
 // CancelTask blocks a queued/claimed task durably before cancelling its worker.
 // A late completion cannot resurrect the task because its claim is invalidated.
+// Terminal or suspended states (done, suspended, expired) are preserved.
 func (p *WorkerPool) CancelTask(taskID, reason string) error {
 	p.queue.mu.Lock()
-	err := p.queue.updateLocked(taskID, func(task *QueueTask) error {
-		if task.State == TaskDone {
+	current, ok := p.queue.tasks[taskID]
+	var err error
+	if !ok {
+		err = fmt.Errorf("task %s not found", taskID)
+	} else if current.State != TaskDone && current.State != TaskSuspended && current.State != TaskExpired {
+		err = p.queue.updateLocked(taskID, func(task *QueueTask) error {
+			task.State, task.BlockReason, task.AssignedTo = TaskBlocked, reason, ""
+			task.LeaseOwner = ""
+			task.LeaseExpiresAt = time.Time{}
+			task.LastHeartbeatAt = time.Time{}
+			task.StartedAt = time.Time{}
+			if task.ExecutionGeneration > 0 {
+				task.ExecutionGeneration++
+			}
 			return nil
-		}
-		task.State, task.BlockReason, task.AssignedTo = TaskBlocked, reason, ""
-		return nil
-	})
+		})
+	}
 	p.queue.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	p.mu.RLock()
-	cancel := p.taskCancels[taskID]
-	p.mu.RUnlock()
-	if cancel != nil {
-		cancel()
-	}
+	p.cancelTaskHandle(taskID)
 	return nil
+}
+
+// SuspendProactive durably suspends a proactive task before cancelling any
+// in-flight worker executing it.
+func (p *WorkerPool) SuspendProactive(taskID, reason string, intentSeq int64) error {
+	if err := p.queue.SuspendProactive(taskID, reason, intentSeq); err != nil {
+		return err
+	}
+	p.cancelTaskHandle(taskID)
+	return nil
+}
+
+func (p *WorkerPool) cancelTaskHandle(taskID string) {
+	p.mu.RLock()
+	handle, ok := p.taskCancels[taskID]
+	p.mu.RUnlock()
+	if ok && handle.cancel != nil {
+		handle.cancel()
+	}
 }
 
 // findIdleWorker finds an idle worker in the pool.
