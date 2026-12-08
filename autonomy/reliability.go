@@ -67,28 +67,40 @@ type Operation struct {
 
 // Execution binds checkpoint writes to one persisted queue claim.
 type Execution struct {
-	queue   *TaskQueue
-	taskID  string
-	attempt int
+	queue      *TaskQueue
+	taskID     string
+	attempt    int
+	generation int64
 }
 
 func NewExecution(q *TaskQueue, task *QueueTask) *Execution {
-	return &Execution{queue: q, taskID: task.ID, attempt: task.Attempts}
+	return &Execution{
+		queue:      q,
+		taskID:     task.ID,
+		attempt:    task.Attempts,
+		generation: task.ExecutionGeneration,
+	}
 }
 
 func (e *Execution) Snapshot() (*QueueTask, error) {
+	if e == nil || e.queue == nil {
+		return nil, ErrStaleExecution
+	}
 	t, ok := e.queue.Get(e.taskID)
-	if !ok || t.State != TaskInProgress || t.Attempts != e.attempt {
+	if !ok || t.State != TaskInProgress || t.Attempts != e.attempt || t.ExecutionGeneration != e.generation {
 		return nil, ErrStaleExecution
 	}
 	return t, nil
 }
 
 func (e *Execution) update(fn func(*QueueTask) error) error {
+	if e == nil || e.queue == nil {
+		return ErrStaleExecution
+	}
 	e.queue.mu.Lock()
 	defer e.queue.mu.Unlock()
 	return e.queue.updateLocked(e.taskID, func(t *QueueTask) error {
-		if t.State != TaskInProgress || t.Attempts != e.attempt {
+		if t.State != TaskInProgress || t.Attempts != e.attempt || t.ExecutionGeneration != e.generation {
 			return ErrStaleExecution
 		}
 		return fn(t)
@@ -115,35 +127,20 @@ func (e *Execution) SaveCheckpoint(data json.RawMessage) error {
 	e.queue.mu.Lock()
 	defer e.queue.mu.Unlock()
 	current, ok := e.queue.tasks[e.taskID]
-	if !ok || current.State != TaskInProgress || current.Attempts != e.attempt {
+	if !ok || current.State != TaskInProgress || current.Attempts != e.attempt || current.ExecutionGeneration != e.generation {
 		return ErrStaleExecution
 	}
-	previousLog := e.queue.checkpointLog[e.taskID]
-	previousSequence := e.queue.checkpointSeq[e.taskID]
-	previousSnapshot := e.queue.checkpointSnapshot[e.taskID]
-	if err := e.queue.appendCheckpointEventLocked(current, data); err != nil {
-		return err
-	}
-	err := e.queue.updateLocked(e.taskID, func(t *QueueTask) error {
-		t.Checkpoint = append(json.RawMessage(nil), data...)
-		t.CheckpointAt = time.Now()
-		return nil
-	})
-	if err != nil {
-		e.queue.checkpointLog[e.taskID] = previousLog
-		e.queue.checkpointSeq[e.taskID] = previousSequence
-		e.queue.checkpointSnapshot[e.taskID] = previousSnapshot
-	}
-	return err
+	return e.queue.saveCheckpointLocked(e.taskID, current, data)
 }
 
 // RenewLease keeps the queue claim alive while a long tool or model call is
-// running. The queue verifies the owner before extending the lease.
+// running. The queue verifies the owner, attempt, and execution generation
+// before extending the lease.
 func (e *Execution) RenewLease(owner string) error {
 	if e == nil || e.queue == nil {
 		return ErrStaleExecution
 	}
-	return e.queue.RenewLease(e.taskID, owner)
+	return e.queue.RenewLeaseForExecution(e.taskID, owner, e.attempt, e.generation)
 }
 
 func (e *Execution) BeginOperation(op Operation) (Operation, error) {
@@ -191,8 +188,8 @@ func (q *TaskQueue) ResolveOperation(taskID, operationID, resolution, output str
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.updateLocked(taskID, func(t *QueueTask) error {
-		if t.State != TaskBlocked {
-			return fmt.Errorf("task must be blocked before reconciliation")
+		if t.State != TaskBlocked && t.State != TaskSuspended {
+			return fmt.Errorf("task must be blocked or suspended before reconciliation")
 		}
 		for i := range t.Operations {
 			op := &t.Operations[i]
@@ -255,10 +252,13 @@ func cloneTask(t *QueueTask) *QueueTask {
 }
 
 func (q *TaskQueue) finishAttempt(t *QueueTask, result *WorkerResult, stopped bool) error {
+	if result == nil {
+		result = &WorkerResult{Error: fmt.Errorf("executor returned no result")}
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.updateLocked(t.ID, func(current *QueueTask) error {
-		if current.State != TaskInProgress || current.Attempts != t.Attempts {
+		if current.State != TaskInProgress || current.Attempts != t.Attempts || current.ExecutionGeneration != t.ExecutionGeneration {
 			return ErrStaleExecution
 		}
 		if result != nil && result.Duration > 0 {

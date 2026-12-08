@@ -1,6 +1,8 @@
 package autonomy
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -9,25 +11,49 @@ import (
 const proposalMetadataKey = "proposal_id"
 
 // SubmitProactive enqueues one task for a research proposal.
-// Repeating the same proposal id returns the existing task.
+// Repeating the same proposal id returns the existing task without waking
+// suspended or expired tasks and without colliding with non-proactive tasks.
 func (q *TaskQueue) SubmitProactive(proposalID, title, description string, intentSeq int64) (*QueueTask, bool, error) {
 	proposalID = strings.TrimSpace(proposalID)
 	if proposalID == "" {
 		return nil, false, fmt.Errorf("proposal id is required")
 	}
-	return q.AddWithAcceptance(title, description, PriorityNormal, []string{"proactive"}, map[string]string{
+	if intentSeq <= 0 {
+		return nil, false, fmt.Errorf("intent_seq must be positive")
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	for _, existing := range q.tasks {
+		if existing.Metadata[proposalMetadataKey] == proposalID {
+			return cloneTask(existing), true, nil
+		}
+	}
+
+	task, err := q.addLocked(title, description, PriorityNormal, []string{"proactive"}, map[string]string{
 		proposalMetadataKey: proposalID,
-		"idempotency_key":   "proposal:" + proposalID,
 		"intent_seq":        fmt.Sprintf("%d", intentSeq),
-	}, nil)
+	}, nil, func(t *QueueTask) {
+		t.IntentSeq = intentSeq
+		t.ExecutionGeneration = 1
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return task, false, nil
 }
 
-// SuspendProactive pauses a task until an explicit resume supplies a new
-// matching intent sequence. Claim, heartbeat and process restart do not
-// move a suspended task back to ready.
+// SuspendProactive pauses a task until an explicit resume supplies a strictly
+// newer intent sequence. Claim, heartbeat, normal retries, and process restart
+// do not move a suspended task back to ready.
 func (q *TaskQueue) SuspendProactive(taskID, reason string, intentSeq int64) error {
-	if strings.TrimSpace(reason) == "" {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
 		return fmt.Errorf("pause reason is required")
+	}
+	if intentSeq <= 0 {
+		return fmt.Errorf("intent_seq must be positive")
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -35,9 +61,13 @@ func (q *TaskQueue) SuspendProactive(taskID, reason string, intentSeq int64) err
 		if t.State == TaskDone || t.State == TaskExpired {
 			return fmt.Errorf("task %s cannot be suspended from %s", taskID, t.State)
 		}
+		if intentSeq < t.IntentSeq {
+			return fmt.Errorf("suspend intent_seq %d must be >= current %d", intentSeq, t.IntentSeq)
+		}
 		t.State = TaskSuspended
 		t.PauseReason = reason
 		t.IntentSeq = intentSeq
+		t.ExecutionGeneration++
 		t.AssignedTo = ""
 		t.LeaseOwner = ""
 		t.LeaseExpiresAt = time.Time{}
@@ -48,42 +78,104 @@ func (q *TaskQueue) SuspendProactive(taskID, reason string, intentSeq int64) err
 }
 
 // ResumeProactive continues the same task only when the caller supplies an
-// intent sequence different from the one recorded at suspend.
+// intent sequence strictly greater than the one recorded on the task.
 func (q *TaskQueue) ResumeProactive(taskID string, intentSeq int64) error {
+	if intentSeq <= 0 {
+		return fmt.Errorf("intent_seq must be positive")
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.updateLocked(taskID, func(t *QueueTask) error {
 		if t.State != TaskSuspended {
 			return fmt.Errorf("task %s is not suspended", taskID)
 		}
-		if intentSeq == t.IntentSeq {
-			return fmt.Errorf("resume requires a new intent sequence")
+		if intentSeq <= t.IntentSeq {
+			return fmt.Errorf("resume intent_seq %d must be greater than %d", intentSeq, t.IntentSeq)
+		}
+		for _, op := range t.Operations {
+			if op.State == "started" {
+				return fmt.Errorf("resolve operation %s before resuming", op.ID)
+			}
 		}
 		t.State = TaskReady
 		t.IntentSeq = intentSeq
 		t.PauseReason = ""
 		t.NextRunAt = time.Time{}
+		t.AssignedTo = ""
+		t.LeaseOwner = ""
+		t.LeaseExpiresAt = time.Time{}
+		t.LastHeartbeatAt = time.Time{}
+		t.StartedAt = time.Time{}
 		t.ExecutionGeneration++
 		return nil
 	})
 }
 
-// CommitProactiveGeneration rejects a checkpoint or completion whose
-// execution generation is older than the task's current generation.
+// CommitProactiveGeneration persists a checkpoint for a running proactive task
+// only when the task is in progress and the caller's execution generation
+// matches the task's current generation.
 func (q *TaskQueue) CommitProactiveGeneration(taskID string, generation int64, checkpoint []byte) error {
+	if len(bytes.TrimSpace(checkpoint)) == 0 || !json.Valid(checkpoint) {
+		return fmt.Errorf("invalid checkpoint JSON")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	current, ok := q.tasks[taskID]
+	if !ok {
+		return fmt.Errorf("task %s not found", taskID)
+	}
+	if generation <= 0 || generation != current.ExecutionGeneration {
+		return fmt.Errorf("%w: stale execution generation %d", ErrStaleExecution, generation)
+	}
+	if current.State != TaskInProgress {
+		return fmt.Errorf("task %s is not in progress (state: %s)", taskID, current.State)
+	}
+	return q.saveCheckpointLocked(taskID, current, checkpoint)
+}
+
+// CompleteProactiveGeneration finishes a running proactive task only when the
+// task is in progress and the caller's execution generation matches the task's
+// current generation.
+func (q *TaskQueue) CompleteProactiveGeneration(taskID string, generation int64, result, verification string, verified bool) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.updateLocked(taskID, func(t *QueueTask) error {
-		if generation != t.ExecutionGeneration {
-			return fmt.Errorf("stale execution generation %d", generation)
+		if generation <= 0 || generation != t.ExecutionGeneration {
+			return fmt.Errorf("%w: stale execution generation %d", ErrStaleExecution, generation)
 		}
-		if t.State == TaskSuspended || t.State == TaskExpired {
-			return fmt.Errorf("task %s is not writable", taskID)
+		if t.State != TaskInProgress {
+			return fmt.Errorf("task %s is not in progress (state: %s)", taskID, t.State)
 		}
-		if len(checkpoint) > 0 {
-			t.Checkpoint = append([]byte(nil), checkpoint...)
-			t.CheckpointAt = time.Now()
+		if verified {
+			if strings.TrimSpace(result) == "" {
+				return fmt.Errorf("completion requires an observed result")
+			}
+			for _, op := range t.Operations {
+				if op.State == "started" {
+					return fmt.Errorf("resolve operation %s before completing", op.ID)
+				}
+			}
 		}
+		t.AssignedTo = ""
+		t.LeaseOwner = ""
+		t.LeaseExpiresAt = time.Time{}
+		t.LastHeartbeatAt = time.Time{}
+		t.Error = ""
+		t.CompletedAt = time.Now()
+		if !verified {
+			t.State = TaskBlocked
+			t.BlockReason = "completion was not verified"
+			t.Verified = false
+			t.Verification = verification
+			if strings.TrimSpace(result) != "" {
+				t.Result = result
+			}
+			return nil
+		}
+		t.State = TaskDone
+		t.Result = result
+		t.Verified = true
+		t.Verification = verification
 		return nil
 	})
 }
