@@ -14,6 +14,12 @@ const proposalMetadataKey = "proposal_id"
 // Repeating the same proposal id returns the existing task without waking
 // suspended or expired tasks and without colliding with non-proactive tasks.
 func (q *TaskQueue) SubmitProactive(proposalID, title, description string, intentSeq int64) (*QueueTask, bool, error) {
+	return q.SubmitProactiveWithOptions(proposalID, title, description, intentSeq, ProactiveTaskOptions{})
+}
+
+// SubmitProactiveWithOptions enqueues one task for a research proposal with
+// explicit validity and budget limits.
+func (q *TaskQueue) SubmitProactiveWithOptions(proposalID, title, description string, intentSeq int64, opts ProactiveTaskOptions) (*QueueTask, bool, error) {
 	proposalID = strings.TrimSpace(proposalID)
 	if proposalID == "" {
 		return nil, false, fmt.Errorf("proposal id is required")
@@ -37,6 +43,15 @@ func (q *TaskQueue) SubmitProactive(proposalID, title, description string, inten
 	}, nil, func(t *QueueTask) {
 		t.IntentSeq = intentSeq
 		t.ExecutionGeneration = 1
+		if !opts.ValidUntil.IsZero() {
+			t.ValidUntil = opts.ValidUntil
+		}
+		if opts.MaxTokens > 0 {
+			t.MaxTokens = opts.MaxTokens
+		}
+		if opts.MaxActiveTime > 0 {
+			t.MaxActiveTimeNanos = int64(opts.MaxActiveTime)
+		}
 	})
 	if err != nil {
 		return nil, false, err
@@ -78,13 +93,28 @@ func (q *TaskQueue) SuspendProactive(taskID, reason string, intentSeq int64) err
 }
 
 // ResumeProactive continues the same task only when the caller supplies an
-// intent sequence strictly greater than the one recorded on the task.
+// intent sequence strictly greater than the one recorded on the task and the
+// wall-clock validity window has not elapsed.
 func (q *TaskQueue) ResumeProactive(taskID string, intentSeq int64) error {
+	return q.ResumeProactiveAt(taskID, intentSeq, time.Now())
+}
+
+// ResumeProactiveAt is ResumeProactive evaluated at a caller-supplied clock.
+func (q *TaskQueue) ResumeProactiveAt(taskID string, intentSeq int64, now time.Time) error {
 	if intentSeq <= 0 {
 		return fmt.Errorf("intent_seq must be positive")
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if current, ok := q.tasks[taskID]; ok && current.State == TaskSuspended && !current.ValidUntil.IsZero() && !now.Before(current.ValidUntil) {
+		if err := q.expireProactiveLocked(current, now); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: task %s validity expired", ErrTaskExpired, taskID)
+	}
 	return q.updateLocked(taskID, func(t *QueueTask) error {
 		if t.State != TaskSuspended {
 			return fmt.Errorf("task %s is not suspended", taskID)

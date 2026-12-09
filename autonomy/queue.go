@@ -93,6 +93,10 @@ type QueueTask struct {
 	// ExecutedNanos is active worker time; queue waits, backoff, and blocked
 	// periods are intentionally excluded from the total execution budget.
 	ExecutedNanos       int64             `json:"executed_nanos,omitempty"`
+	ValidUntil          time.Time         `json:"valid_until,omitempty"`
+	TokensUsed          int               `json:"tokens_used,omitempty"`
+	MaxTokens           int               `json:"max_tokens,omitempty"`
+	MaxActiveTimeNanos  int64             `json:"max_active_time_nanos,omitempty"`
 	LeaseOwner          string            `json:"lease_owner,omitempty"`
 	LeaseExpiresAt      time.Time         `json:"lease_expires_at,omitempty"`
 	LastHeartbeatAt     time.Time         `json:"last_heartbeat_at,omitempty"`
@@ -137,6 +141,9 @@ type TaskQueue struct {
 	checkpointSnapshot map[string]uint64
 	checkpointAttempt  map[string]int
 	checkpointGen      map[string]int64
+	bgBudget           BackgroundBudgetConfig
+	fgTokensUsed       int
+	bgReservedTokens   map[string]int
 }
 
 type persistedTaskQueue struct {
@@ -158,6 +165,7 @@ func NewTaskQueue(bufferSize int) *TaskQueue {
 		checkpointSnapshot: make(map[string]uint64),
 		checkpointAttempt:  make(map[string]int),
 		checkpointGen:      make(map[string]int64),
+		bgReservedTokens:   make(map[string]int),
 	}
 }
 
@@ -310,6 +318,15 @@ func (q *TaskQueue) claim(workerID, taskID string) (*QueueTask, error) {
 	var best *QueueTask
 	for _, t := range q.tasks {
 		if t.State != TaskReady || (taskID != "" && t.ID != taskID) || now.Before(t.NextRunAt) {
+			continue
+		}
+		if isProactiveTask(t) && !t.ValidUntil.IsZero() && !now.Before(t.ValidUntil) {
+			if err := q.expireProactiveLocked(t, now); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if isProactiveTask(t) && !q.canClaimProactiveLocked(t, now) {
 			continue
 		}
 		if reason := q.budgetExceeded(t, now); reason != "" {
