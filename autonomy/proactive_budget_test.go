@@ -101,7 +101,9 @@ func TestProactiveBudgetConcurrentMaxConcurrency(t *testing.T) {
 
 func TestProactiveBudgetSuspendResumePreservesTokensAndExpiresWallClock(t *testing.T) {
 	q := NewTaskQueue(16)
-	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	// Pull uses the wall clock. Anchor the synthetic offsets to its clock
+	// so the task is valid at claim and expires only after the second pause.
+	t0 := time.Now().UTC()
 	task, _, err := q.SubmitProactiveWithOptions("prop-wall", "task", "desc", 1, ProactiveTaskOptions{
 		ValidUntil:    t0.Add(10 * time.Minute),
 		MaxTokens:     500,
