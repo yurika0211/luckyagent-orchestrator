@@ -262,6 +262,7 @@ const (
 	StatusPartial
 	StatusFailed
 	StatusCancelled
+	StatusCancelling
 )
 
 func (s TaskStatus) String() string {
@@ -276,6 +277,8 @@ func (s TaskStatus) String() string {
 		return "partial"
 	case StatusFailed:
 		return "failed"
+	case StatusCancelling:
+		return "cancelling"
 	case StatusCancelled:
 		return "cancelled"
 	default:
@@ -467,6 +470,9 @@ func DelegateExecutionSessionID(ctx context.Context) string {
 
 // DelegateManager 子代理委派管理器
 type DelegateManager struct {
+	// Serialize lifecycle writes without holding mu across storage operations.
+	transitionMu sync.Mutex
+
 	mu                       sync.RWMutex
 	config                   DelegateConfig
 	workspacePolicy          WorkspacePolicy
@@ -550,7 +556,7 @@ func (dm *DelegateManager) SetTaskStore(store taskstore.Store) error {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
 	for _, t := range dm.tasks {
-		if t.Status == StatusRunning || t.Status == StatusPending {
+		if t.Status == StatusRunning || t.Status == StatusPending || t.Status == StatusCancelling {
 			return fmt.Errorf("cannot replace store during active delegation")
 		}
 	}
@@ -888,7 +894,7 @@ func taskModeFromCollab(mode collab.CollabMode) taskstore.Mode {
 
 func isValidDelegateStatus(status string) bool {
 	switch status {
-	case StatusPending.String(), StatusRunning.String(), StatusCompleted.String(), StatusPartial.String(), StatusFailed.String(), StatusCancelled.String():
+	case StatusPending.String(), StatusRunning.String(), StatusCancelling.String(), StatusCompleted.String(), StatusPartial.String(), StatusFailed.String(), StatusCancelled.String():
 		return true
 	default:
 		return false
@@ -1089,7 +1095,7 @@ func (dm *DelegateManager) HandleDelegateWithOwner(args map[string]any, owner Ow
 			dm.mu.Unlock()
 			return string(response), nil
 		}
-		if t.Status == StatusPending || t.Status == StatusRunning {
+		if t.Status == StatusPending || t.Status == StatusRunning || t.Status == StatusCancelling {
 			running++
 		}
 	}
@@ -1171,6 +1177,7 @@ func (dm *DelegateManager) HandleDelegateWithOwner(args map[string]any, owner Ow
 		ChildModel:             childModel,
 	}
 	dm.tasks[taskID] = task
+	createdTask := cloneDelegateTask(task)
 	store := dm.taskStore
 	events := dm.taskEvents
 	initializeSession := dm.sessionInitializer
@@ -1178,7 +1185,7 @@ func (dm *DelegateManager) HandleDelegateWithOwner(args map[string]any, owner Ow
 	// A resume keeps the finished child's messages. Initializing that session
 	// again would replace the tool transcript the continuation needs.
 	if initializeSession != nil && resumed == nil {
-		snapshot := cloneDelegateTask(task)
+		snapshot := createdTask
 		if err := initializeSession(&snapshot); err != nil {
 			dm.mu.Lock()
 			delete(dm.tasks, taskID)
@@ -1187,17 +1194,28 @@ func (dm *DelegateManager) HandleDelegateWithOwner(args map[string]any, owner Ow
 		}
 	}
 
-	dm.recordDelegateTaskCreated(store, events, task, timeout, maxChildren, allowRecursive, plannerTrace)
-
-	// 异步执行
-	go dm.executeTask(taskID, description, enrichedContext, timeout)
+	// The initialization hook may be slow. A pending stop can arrive before
+	// the durable record exists; reconcile it before dispatching a worker.
+	dm.transitionMu.Lock()
+	dm.recordDelegateTaskCreated(store, events, &createdTask, timeout, maxChildren, allowRecursive, plannerTrace)
+	dm.mu.RLock()
+	ready := cloneDelegateTask(task)
+	dm.mu.RUnlock()
+	dm.transitionMu.Unlock()
+	startStatus := StatusRunning
+	if ready.Status == StatusCancelled {
+		startStatus = StatusCancelled
+		dm.recordDelegateTaskFinished(store, events, ready)
+	} else {
+		go dm.executeTask(taskID, description, enrichedContext, timeout)
+	}
 
 	result, _ := json.Marshal(StartResponse{
 		TaskID:             taskID,
 		ExecutionSessionID: executionSessionID,
 		ParentSessionID:    owner.SessionID,
 		Role:               role,
-		Status:             StatusRunning.String(),
+		Status:             startStatus.String(),
 		Mode:               string(mode),
 		PlannedMode:        string(plannedMode),
 		PlannerSummary:     plannerSummary,
@@ -1261,7 +1279,7 @@ func (dm *DelegateManager) executeTask(taskID, description, contextStr string, t
 	events := dm.taskEvents
 	executionTask := cloneDelegateTask(task)
 	dm.mu.Unlock()
-	dm.recordDelegateTaskStarted(store, events, task)
+	dm.recordDelegateTaskStarted(store, events, &executionTask)
 	defer func() {
 		cancel()
 		dm.mu.Lock()
@@ -1289,8 +1307,9 @@ func (dm *DelegateManager) executeTask(taskID, description, contextStr string, t
 			err = fmt.Errorf("delegate returned empty result")
 		}
 		dm.mu.Lock()
-		if task.Status == StatusCancelled {
-			// Cancellation was requested through delegate_cancel; preserve it.
+		if task.Status == StatusCancelling {
+			// Only the executor can confirm that all owned work has returned.
+			task.Status = StatusCancelled
 		} else if err != nil {
 			if strings.TrimSpace(result) != "" {
 				task.Status = StatusPartial
@@ -1318,7 +1337,10 @@ func (dm *DelegateManager) executeTask(taskID, description, contextStr string, t
 	select {
 	case <-ctx.Done():
 		dm.mu.Lock()
-		if task.Status != StatusCancelled {
+		if task.Status == StatusCancelling {
+			task.Status = StatusCancelled
+			task.CompletedAt = time.Now()
+		} else if task.Status != StatusCancelled {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				task.Status = StatusCancelled
 			} else {
@@ -1335,7 +1357,10 @@ func (dm *DelegateManager) executeTask(taskID, description, contextStr string, t
 	}
 
 	dm.mu.Lock()
-	if task.Status != StatusCancelled {
+	if task.Status == StatusCancelling {
+		task.Status = StatusCancelled
+		task.CompletedAt = time.Now()
+	} else if task.Status != StatusCancelled {
 		task.Status = StatusFailed
 		task.Error = "no agent executor configured"
 		task.CompletedAt = time.Now()
@@ -1709,12 +1734,13 @@ func (dm *DelegateManager) HandleListForSession(args map[string]any, sessionID s
 	dm.mu.RUnlock()
 
 	byStatus := map[string]int{
-		StatusPending.String():   0,
-		StatusRunning.String():   0,
-		StatusCompleted.String(): 0,
-		StatusPartial.String():   0,
-		StatusFailed.String():    0,
-		StatusCancelled.String(): 0,
+		StatusPending.String():    0,
+		StatusRunning.String():    0,
+		StatusCancelling.String(): 0,
+		StatusCompleted.String():  0,
+		StatusPartial.String():    0,
+		StatusFailed.String():     0,
+		StatusCancelled.String():  0,
 	}
 	filtered := make([]DelegateTask, 0, len(snapshots))
 	for _, t := range snapshots {
@@ -1874,15 +1900,21 @@ func (dm *DelegateManager) HandleCancelForSession(args map[string]any, sessionID
 		return "", err
 	}
 
+	dm.mu.RLock()
+	status := StatusCancelled
+	if task := dm.tasks[taskID]; task != nil {
+		status = task.Status
+	}
+	dm.mu.RUnlock()
 	result, _ := json.Marshal(CancelResponse{
 		TaskID:  taskID,
-		Status:  StatusCancelled.String(),
-		Message: fmt.Sprintf("Task '%s' cancelled.", taskID),
+		Status:  status.String(),
+		Message: fmt.Sprintf("Task '%s' %s.", taskID, status),
 	})
 	return string(result), nil
 }
 
-// CancelTask stops a running delegated task and persists its cancellation.
+// CancelTask requests a stop. A running worker owns terminal confirmation.
 // HTTP task APIs use this method so cancellation has the same behavior as the
 // delegate_cancel tool.
 func (dm *DelegateManager) CancelTask(taskID, reason string) error {
@@ -1894,31 +1926,54 @@ func (dm *DelegateManager) CancelTask(taskID, reason string) error {
 		reason = "cancelled by user"
 	}
 
+	dm.transitionMu.Lock()
 	dm.mu.Lock()
 	task, ok := dm.tasks[taskID]
 	if !ok {
 		dm.mu.Unlock()
+		dm.transitionMu.Unlock()
 		return fmt.Errorf("task not found: %s", taskID)
 	}
 	switch task.Status {
+	case StatusCancelling:
+		dm.mu.Unlock()
+		dm.transitionMu.Unlock()
+		return nil
 	case StatusCompleted, StatusPartial, StatusFailed, StatusCancelled:
 		status := task.Status.String()
 		dm.mu.Unlock()
+		dm.transitionMu.Unlock()
 		return fmt.Errorf("task %s cannot be cancelled from status %s", taskID, status)
 	}
-	task.Status = StatusCancelled
 	task.Error = reason
-	task.CompletedAt = time.Now()
+	store, events := dm.taskStore, dm.taskEvents
 	cancel := dm.cancels[taskID]
-	store := dm.taskStore
-	events := dm.taskEvents
-	snapshot := cloneDelegateTask(task)
-	dm.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
+	if cancel == nil {
+		// A worker cannot start after this transition under dm.mu.
+		task.Status = StatusCancelled
+		task.CompletedAt = time.Now()
+		snapshot := cloneDelegateTask(task)
+		dm.mu.Unlock()
+		dm.transitionMu.Unlock()
+		dm.recordDelegateTaskFinished(store, events, snapshot)
+		return nil
 	}
-	dm.recordDelegateTaskFinished(store, events, snapshot)
+	task.Status = StatusCancelling
+	dm.mu.Unlock()
+	defer dm.transitionMu.Unlock()
+	cancel()
+	if store != nil {
+		record, found, err := store.Get(taskID)
+		if err != nil {
+			return err
+		}
+		if found {
+			record.Status = taskstore.StatusCancelling
+			record.Outcome.Status = record.Status
+			record.Outcome.UserFeedback = reason
+			return store.Update(record)
+		}
+	}
 	return nil
 }
 
@@ -1989,6 +2044,15 @@ func (dm *DelegateManager) recordDelegateTaskStarted(store taskstore.Store, even
 	if store == nil || events == nil || task == nil {
 		return
 	}
+	dm.transitionMu.Lock()
+	defer dm.transitionMu.Unlock()
+	dm.mu.RLock()
+	live := dm.tasks[task.ID]
+	running := live != nil && live.Status == StatusRunning
+	dm.mu.RUnlock()
+	if !running {
+		return
+	}
 	record, ok, err := store.Get(task.ID)
 	if err != nil || !ok {
 		return
@@ -2005,8 +2069,13 @@ func (dm *DelegateManager) recordDelegateTaskFinished(store taskstore.Store, eve
 	if store == nil || events == nil || strings.TrimSpace(task.ID) == "" {
 		return
 	}
+	dm.transitionMu.Lock()
+	defer dm.transitionMu.Unlock()
 	record, ok, err := store.Get(task.ID)
 	if err != nil || !ok {
+		return
+	}
+	if task.Status == StatusCancelled && record.Status == taskstore.StatusCancelled {
 		return
 	}
 	record.Status = delegateStatusToUnified(task.Status)
@@ -2060,6 +2129,8 @@ func delegateStatusToUnified(status TaskStatus) taskstore.Status {
 	switch status {
 	case StatusPending:
 		return taskstore.StatusPending
+	case StatusCancelling:
+		return taskstore.StatusCancelling
 	case StatusRunning:
 		return taskstore.StatusRunning
 	case StatusCompleted:
@@ -2141,10 +2212,12 @@ func (dm *DelegateManager) DelegateParallel(descriptions []string, contextStr st
 				StartedAt:   time.Now(),
 			}
 			dm.tasks[taskID] = task
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			dm.cancels[taskID] = cancel
+			task.Status = StatusRunning
 			dm.mu.Unlock()
 
 			// 执行任务
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 
 			var result string
@@ -2158,7 +2231,11 @@ func (dm *DelegateManager) DelegateParallel(descriptions []string, contextStr st
 
 			// 更新任务状态
 			dm.mu.Lock()
-			if err != nil {
+			delete(dm.cancels, taskID)
+			if task.Status == StatusCancelling {
+				task.Status = StatusCancelled
+				result, err = "", context.Canceled
+			} else if err != nil {
 				task.Status = StatusFailed
 				task.Error = err.Error()
 			} else {

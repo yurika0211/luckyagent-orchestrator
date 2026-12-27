@@ -130,3 +130,11 @@ Publish the orchestrator first, then tools, API, and finally the host's pinned
 dependency versions. The initial orchestrator version is `v0.1.0`. Consumer
 release builds use downloadable versions with `GOWORK=off`; workspace files
 are only needed when developing against local changes.
+
+## Cancellation confirmation
+
+A live delegate reports `cancelling` while its executor is unwinding. The task
+continues to occupy its concurrency slot. Only executor exit sets CompletedAt
+and emits the terminal cancellation event. Repeated stop requests while waiting
+are idempotent. A task stopped before dispatch never starts. A restart during
+cancellation follows the interrupted-task recovery path.
