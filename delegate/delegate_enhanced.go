@@ -248,10 +248,15 @@ func (dm *DelegateManager) DelegateToMCP(ctx context.Context, serverName, toolNa
 func (dm *DelegateManager) executeSkillTask(ctx context.Context, taskID, skillName, description string) {
 	dm.mu.Lock()
 	task := dm.tasks[taskID]
+	if task == nil || task.Status == StatusCancelled {
+		dm.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, dm.config.Timeout)
+	dm.cancels[taskID] = cancel
 	task.Status = StatusRunning
 	dm.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(ctx, dm.config.Timeout)
 	defer cancel()
 	result, err := dm.runChild(ctx, description, fmt.Sprintf("Use the installed skill %q for the assigned task. Report missing skills or unfinished work explicitly.", skillName), AgentExecutorOptions{})
 	if err == nil {
@@ -259,7 +264,12 @@ func (dm *DelegateManager) executeSkillTask(ctx context.Context, taskID, skillNa
 	}
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
+	delete(dm.cancels, taskID)
 	task.CompletedAt = time.Now()
+	if task.Status == StatusCancelling {
+		task.Status = StatusCancelled
+		return
+	}
 	if task.Status == StatusCancelled {
 		return
 	}
@@ -275,10 +285,15 @@ func (dm *DelegateManager) executeSkillTask(ctx context.Context, taskID, skillNa
 func (dm *DelegateManager) executeMCPTask(ctx context.Context, taskID, serverName, toolName string, args map[string]any) {
 	dm.mu.Lock()
 	task := dm.tasks[taskID]
+	if task == nil || task.Status == StatusCancelled {
+		dm.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, dm.config.Timeout)
+	dm.cancels[taskID] = cancel
 	task.Status = StatusRunning
-	executor, timeout := dm.mcpExecutor, dm.config.Timeout
+	executor := dm.mcpExecutor
 	dm.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var result string
 	var err error
@@ -292,7 +307,12 @@ func (dm *DelegateManager) executeMCPTask(ctx context.Context, taskID, serverNam
 	}
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
+	delete(dm.cancels, taskID)
 	task.CompletedAt = time.Now()
+	if task.Status == StatusCancelling {
+		task.Status = StatusCancelled
+		return
+	}
 	if task.Status == StatusCancelled {
 		return
 	}

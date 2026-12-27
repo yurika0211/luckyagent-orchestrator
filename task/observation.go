@@ -100,7 +100,7 @@ func ReduceObservation(record Record, events []Event) MainAgentObservation {
 	terminalChildren := 0
 	for _, state := range childStates {
 		switch state {
-		case StatusPending, StatusRunning:
+		case StatusPending, StatusRunning, StatusCancelling:
 			obs.RunningChildren++
 		case StatusCompleted, StatusPartial:
 			obs.CompletedChildren++
@@ -135,6 +135,9 @@ func ReduceObservation(record Record, events []Event) MainAgentObservation {
 	if obs.Status == StatusFailed || obs.Status == StatusBlocked {
 		obs.RecommendedNext = "ask_user"
 	}
+	if obs.Status == StatusCancelling {
+		obs.RecommendedNext = "wait"
+	}
 	return obs
 }
 
@@ -142,7 +145,7 @@ func progressForStatus(status Status) float64 {
 	switch status {
 	case StatusCompleted, StatusPartial, StatusCancelled:
 		return 1
-	case StatusRunning:
+	case StatusRunning, StatusCancelling:
 		return 0.5
 	default:
 		return 0

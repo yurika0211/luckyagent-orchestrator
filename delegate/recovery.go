@@ -27,7 +27,7 @@ func restoreDelegateTasks(store taskstore.Store) (map[string]*DelegateTask, erro
 			status = StatusCompleted
 		case taskstore.StatusCancelled:
 			status = StatusCancelled
-		case taskstore.StatusPending, taskstore.StatusRunning:
+		case taskstore.StatusPending, taskstore.StatusRunning, taskstore.StatusCancelling:
 			record.Status, record.CompletedAt = taskstore.StatusFailed, time.Now()
 			record.Outcome.Status, record.Outcome.Verified = taskstore.StatusFailed, false
 			record.Outcome.UserFeedback = "delegate interrupted by runtime restart; inspect child sessions and any linked autonomy task before retrying"
@@ -57,7 +57,7 @@ func restoreDelegateTasks(store taskstore.Store) (map[string]*DelegateTask, erro
 func (dm *DelegateManager) checkAdmissionLocked() error {
 	active := 0
 	for _, t := range dm.tasks {
-		if t.Status == StatusPending || t.Status == StatusRunning {
+		if t.Status == StatusPending || t.Status == StatusRunning || t.Status == StatusCancelling {
 			active++
 		}
 	}
