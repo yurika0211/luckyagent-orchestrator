@@ -112,6 +112,12 @@ No configuration schema or example values change. LuckyAgent continues to
 map its existing `autonomy.*` and `delegate.*` settings to engine options and
 to choose runtime home paths itself.
 
+## Checkpoint commit boundary
+
+The version-1 queue snapshot records the committed byte length of the companion checkpoint journal in `checkpoint_bytes`. A missing field selects legacy replay of the entire log. A zero length selects only inline checkpoints. The writer syncs new events before publishing the snapshot. Recovery ignores an unpublished suffix, and the next append can replace it after checking the persisted prefix. A missing or short committed prefix fails recovery without changing the stored snapshot. Keep one writer per queue file.
+
+Compaction publishes a self-contained snapshot with a zero-length journal before retiring the previous log. A cleanup error after publication leaves the snapshot authoritative. Reopen the queue after an uncertain commit.
+
 ## Local development and release order
 
 For joint development, initialize an ignored workspace in each consumer that

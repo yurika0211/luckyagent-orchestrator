@@ -1,6 +1,10 @@
 package autonomy
 
-import "sort"
+import (
+	"fmt"
+	"os"
+	"sort"
+)
 
 // CompactCompleted bounds history in a caller-owned foreground store. Unfinished
 // tasks retain every checkpoint and operation; completed transcripts already
@@ -39,13 +43,22 @@ func (q *TaskQueue) CompactCompleted(keep int) error {
 	}
 	previous := q.tasks
 	q.tasks = next
-	if err := q.rewriteCheckpointEventsLocked(); err != nil {
+	// First publish a self-contained snapshot that needs zero bytes of
+	// the old journal. Either side of the rename is independently replayable.
+	if err := q.writeSnapshotLocked(true); err != nil {
 		q.tasks = previous
 		return err
 	}
-	if err := q.persistLocked(); err != nil {
-		q.tasks = previous
-		return err
+	q.checkpointBytes = 0
+	clear(q.checkpointLog)
+	clear(q.checkpointSeq)
+	clear(q.checkpointSnapshot)
+	clear(q.checkpointAttempt)
+	clear(q.checkpointGen)
+	if path := q.checkpointEventsPath(); path != "" {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("queue compacted but checkpoint log cleanup failed: %w", err)
+		}
 	}
 	return nil
 }
