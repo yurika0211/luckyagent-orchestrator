@@ -26,9 +26,11 @@ type BackgroundBudgetConfig struct {
 
 // ProactiveTaskOptions configures per-task wall-clock validity and budgets.
 type ProactiveTaskOptions struct {
-	ValidUntil    time.Time
-	MaxTokens     int
-	MaxActiveTime time.Duration
+	DeliverySessionID string
+	DeliveryScopeID   string
+	ValidUntil        time.Time
+	MaxTokens         int
+	MaxActiveTime     time.Duration
 }
 
 // SetBackgroundBudget updates the queue's background budget and concurrency policy.
