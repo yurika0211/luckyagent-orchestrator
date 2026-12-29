@@ -916,10 +916,6 @@ func TestToolWorkerSpawn(t *testing.T) {
 	kit := &AutonomyKit{queue: q, pool: pool, heartbeat: hb}
 	_ = NewToolDefinitions(kit)
 
-	ctx := context.Background()
-	pool.Start(ctx)
-	defer pool.Stop()
-
 	// Add a task first
 	task := q.Add("Test task", "Do something", PriorityNormal, nil)
 
@@ -932,6 +928,11 @@ func TestToolWorkerSpawn(t *testing.T) {
 	if taskCopy.State != TaskReady {
 		t.Fatalf("expected task to be ready, got %s", taskCopy.State)
 	}
+
+	// Start dispatch only after observing the initial ready state.
+	ctx := context.Background()
+	pool.Start(ctx)
+	defer pool.Stop()
 
 	workers := pool.ListWorkers()
 	if len(workers) < 1 {

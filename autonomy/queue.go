@@ -120,6 +120,9 @@ type QueueTask struct {
 	Result              string            `json:"result,omitempty"`
 	Error               string            `json:"error,omitempty"`
 	Tags                []string          `json:"tags,omitempty"`
+	DeliverySessionID   string            `json:"delivery_session_id,omitempty"`
+	DeliveryScopeID     string            `json:"delivery_scope_id,omitempty"`
+	OutcomeKind         string            `json:"outcome_kind,omitempty"`
 	Metadata            map[string]string `json:"metadata,omitempty"`
 	CreatedAt           time.Time         `json:"created_at"`
 	UpdatedAt           time.Time         `json:"updated_at,omitempty"`
@@ -225,7 +228,8 @@ func (q *TaskQueue) AddWithAcceptance(title, description string, priority TaskPr
 
 	if key := strings.TrimSpace(metadata["idempotency_key"]); key != "" {
 		for _, existing := range q.tasks {
-			if existing.Metadata["idempotency_key"] == key {
+			if existing.Metadata["idempotency_key"] == key &&
+				existing.Metadata["parent_session_id"] == metadata["parent_session_id"] {
 				return cloneTask(existing), true, nil
 			}
 		}
@@ -256,6 +260,7 @@ func (q *TaskQueue) addLocked(title, description string, priority TaskPriority, 
 		Tags:               append([]string(nil), tags...),
 		AcceptanceCriteria: append([]string(nil), criteria...),
 		Metadata:           meta,
+		DeliverySessionID:  strings.TrimSpace(meta["parent_session_id"]),
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
@@ -402,6 +407,9 @@ func (q *TaskQueue) Complete(taskID, result string) error {
 	defer q.mu.Unlock()
 
 	return q.updateLocked(taskID, func(t *QueueTask) error {
+		if t.OutcomeKind == OutcomeCancelled {
+			return fmt.Errorf("task %s is cancelled", taskID)
+		}
 		if strings.TrimSpace(result) == "" {
 			return fmt.Errorf("completion requires an observed result")
 		}
@@ -420,6 +428,7 @@ func (q *TaskQueue) Complete(taskID, result string) error {
 		t.AssignedTo, t.LeaseOwner = "", ""
 		t.LeaseExpiresAt, t.LastHeartbeatAt = time.Time{}, time.Time{}
 		t.Verified, t.Verification = true, "operator supplied completion result"
+		t.OutcomeKind = ""
 		return nil
 	})
 }
@@ -430,7 +439,7 @@ func (q *TaskQueue) Fail(taskID, errMsg string, retry bool) error {
 	defer q.mu.Unlock()
 
 	return q.updateLocked(taskID, func(t *QueueTask) error {
-		if t.State == TaskSuspended || t.State == TaskExpired || t.State == TaskDone {
+		if t.State == TaskSuspended || t.State == TaskExpired || t.State == TaskDone || t.OutcomeKind == OutcomeCancelled {
 			return fmt.Errorf("cannot fail task %s in state %s", taskID, t.State)
 		}
 		t.Error, t.AssignedTo = errMsg, ""
@@ -456,7 +465,7 @@ func (q *TaskQueue) Block(taskID, reason string) error {
 	defer q.mu.Unlock()
 
 	return q.updateLocked(taskID, func(t *QueueTask) error {
-		if t.State == TaskSuspended || t.State == TaskExpired || t.State == TaskDone {
+		if t.State == TaskSuspended || t.State == TaskExpired || t.State == TaskDone || t.OutcomeKind == OutcomeCancelled {
 			return fmt.Errorf("cannot block task %s in state %s", taskID, t.State)
 		}
 		t.State, t.BlockReason, t.AssignedTo = TaskBlocked, reason, ""
@@ -475,7 +484,7 @@ func (q *TaskQueue) Unblock(taskID string) error {
 	defer q.mu.Unlock()
 
 	return q.updateLocked(taskID, func(t *QueueTask) error {
-		if t.State != TaskBlocked {
+		if t.State != TaskBlocked || t.OutcomeKind == OutcomeCancelled {
 			return fmt.Errorf("task %s is not blocked", taskID)
 		}
 		for _, op := range t.Operations {
@@ -484,6 +493,7 @@ func (q *TaskQueue) Unblock(taskID string) error {
 			}
 		}
 		t.State, t.BlockReason, t.Error = TaskReady, "", ""
+		t.OutcomeKind = ""
 		t.NextRunAt, t.CompletedAt = time.Time{}, time.Time{}
 		// Explicit intervention invalidates the old claim, but active-time and
 		// slice budgets remain consumed; checkpoints survive.

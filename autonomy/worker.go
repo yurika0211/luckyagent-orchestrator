@@ -682,14 +682,29 @@ func (p *WorkerPool) executeTask(ctx context.Context, w *Worker, task *QueueTask
 // A late completion cannot resurrect the task because its claim is invalidated.
 // Terminal or suspended states (done, suspended, expired) are preserved.
 func (p *WorkerPool) CancelTask(taskID, reason string) error {
+	return p.cancelTask(taskID, reason, false)
+}
+
+// StopTask stops a user-selected task, including suspended work. The task
+// remains visible for audit but cannot be resumed under its old authorization.
+func (p *WorkerPool) StopTask(taskID, reason string) error {
+	return p.cancelTask(taskID, reason, true)
+}
+
+func (p *WorkerPool) cancelTask(taskID, reason string, terminal bool) error {
 	p.queue.mu.Lock()
 	current, ok := p.queue.tasks[taskID]
 	var err error
 	if !ok {
 		err = fmt.Errorf("task %s not found", taskID)
-	} else if current.State != TaskDone && current.State != TaskSuspended && current.State != TaskExpired {
+	} else if current.State != TaskDone && current.State != TaskExpired && current.OutcomeKind != OutcomeCancelled &&
+		(current.State != TaskSuspended || terminal) {
 		err = p.queue.updateLocked(taskID, func(task *QueueTask) error {
 			task.State, task.BlockReason, task.AssignedTo = TaskBlocked, reason, ""
+			if terminal {
+				task.OutcomeKind = OutcomeCancelled
+				task.CompletedAt = time.Now()
+			}
 			task.LeaseOwner = ""
 			task.LeaseExpiresAt = time.Time{}
 			task.LastHeartbeatAt = time.Time{}
