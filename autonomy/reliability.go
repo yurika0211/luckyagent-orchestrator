@@ -11,6 +11,16 @@ import (
 // ErrYield means a slice ended with a durable checkpoint, not a failed task.
 var ErrYield = errors.New("task slice exhausted; continue from checkpoint")
 var ErrBlocked = errors.New("task requires intervention")
+var ErrWaitingApproval = errors.New("task is waiting for approval")
+var ErrPartialResult = errors.New("task has a verified partial result")
+
+const (
+	OutcomeWaitingApproval = "waiting_approval"
+	OutcomePartial         = "partial"
+	OutcomeCancelled       = "cancelled"
+	OutcomeUnverified      = "unverified"
+)
+
 var ErrStaleExecution = errors.New("task execution is no longer current")
 
 type RunPolicy struct {
@@ -268,10 +278,11 @@ func (q *TaskQueue) finishAttempt(t *QueueTask, result *WorkerResult, stopped bo
 		current.LeaseOwner = ""
 		current.LeaseExpiresAt = time.Time{}
 		current.LastHeartbeatAt = time.Time{}
-		current.Error = ""
+		current.Error, current.OutcomeKind = "", ""
 		if result.Error == nil {
-			if !result.Verified {
-				current.State, current.BlockReason = TaskBlocked, "completion was not verified"
+			if !result.Verified || strings.TrimSpace(result.Output) == "" {
+				current.OutcomeKind = OutcomeUnverified
+				current.State, current.BlockReason = TaskBlocked, "completion requires verified, non-empty output"
 			} else {
 				current.State, current.Result = TaskDone, result.Output
 				current.Verified, current.Verification = true, result.Verification
@@ -281,6 +292,13 @@ func (q *TaskQueue) finishAttempt(t *QueueTask, result *WorkerResult, stopped bo
 		}
 		current.Error = result.Error.Error()
 		switch {
+		case errors.Is(result.Error, ErrWaitingApproval):
+			current.State, current.BlockReason = TaskBlocked, current.Error
+			current.OutcomeKind = OutcomeWaitingApproval
+		case errors.Is(result.Error, ErrPartialResult):
+			current.State, current.BlockReason = TaskBlocked, current.Error
+			current.OutcomeKind = OutcomePartial
+			current.Result = result.Output
 		case errors.Is(result.Error, ErrBlocked):
 			current.State, current.BlockReason = TaskBlocked, current.Error
 		case stopped:

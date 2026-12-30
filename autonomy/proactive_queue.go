@@ -42,6 +42,8 @@ func (q *TaskQueue) SubmitProactiveWithOptions(proposalID, title, description st
 		"intent_seq":        fmt.Sprintf("%d", intentSeq),
 	}, nil, func(t *QueueTask) {
 		t.IntentSeq = intentSeq
+		t.DeliverySessionID = opts.DeliverySessionID
+		t.DeliveryScopeID = opts.DeliveryScopeID
 		t.ExecutionGeneration = 1
 		if !opts.ValidUntil.IsZero() {
 			t.ValidUntil = opts.ValidUntil
@@ -73,7 +75,7 @@ func (q *TaskQueue) SuspendProactive(taskID, reason string, intentSeq int64) err
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.updateLocked(taskID, func(t *QueueTask) error {
-		if t.State == TaskDone || t.State == TaskExpired {
+		if t.State == TaskDone || t.State == TaskExpired || t.OutcomeKind == OutcomeCancelled {
 			return fmt.Errorf("task %s cannot be suspended from %s", taskID, t.State)
 		}
 		if intentSeq < t.IntentSeq {

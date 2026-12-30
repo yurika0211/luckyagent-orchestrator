@@ -25,13 +25,14 @@ const (
 type Status string
 
 const (
-	StatusPending   Status = "pending"
-	StatusRunning   Status = "running"
-	StatusCompleted Status = "completed"
-	StatusPartial   Status = "partial"
-	StatusFailed    Status = "failed"
-	StatusBlocked   Status = "blocked"
-	StatusCancelled Status = "cancelled"
+	StatusPending    Status = "pending"
+	StatusRunning    Status = "running"
+	StatusCancelling Status = "cancelling"
+	StatusCompleted  Status = "completed"
+	StatusPartial    Status = "partial"
+	StatusFailed     Status = "failed"
+	StatusBlocked    Status = "blocked"
+	StatusCancelled  Status = "cancelled"
 )
 
 type EventType string

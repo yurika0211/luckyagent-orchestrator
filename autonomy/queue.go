@@ -120,6 +120,9 @@ type QueueTask struct {
 	Result              string            `json:"result,omitempty"`
 	Error               string            `json:"error,omitempty"`
 	Tags                []string          `json:"tags,omitempty"`
+	DeliverySessionID   string            `json:"delivery_session_id,omitempty"`
+	DeliveryScopeID     string            `json:"delivery_scope_id,omitempty"`
+	OutcomeKind         string            `json:"outcome_kind,omitempty"`
 	Metadata            map[string]string `json:"metadata,omitempty"`
 	CreatedAt           time.Time         `json:"created_at"`
 	UpdatedAt           time.Time         `json:"updated_at,omitempty"`
@@ -136,6 +139,7 @@ type TaskQueue struct {
 	policy             RunPolicy
 	persistenceError   error
 	sessionInitializer func(*QueueTask) (string, error)
+	checkpointBytes    int64 // prefix committed by the queue snapshot
 	checkpointLog      map[string]bool
 	checkpointSeq      map[string]uint64
 	checkpointSnapshot map[string]uint64
@@ -147,9 +151,11 @@ type TaskQueue struct {
 }
 
 type persistedTaskQueue struct {
-	Version int         `json:"version"`
-	NextID  int64       `json:"next_id"`
-	Tasks   []QueueTask `json:"tasks"`
+	// nil is a legacy snapshot whose entire journal must be replayed.
+	CheckpointBytes *int64      `json:"checkpoint_bytes,omitempty"`
+	Version         int         `json:"version"`
+	NextID          int64       `json:"next_id"`
+	Tasks           []QueueTask `json:"tasks"`
 }
 
 // NewTaskQueue creates a new task queue.
@@ -222,7 +228,8 @@ func (q *TaskQueue) AddWithAcceptance(title, description string, priority TaskPr
 
 	if key := strings.TrimSpace(metadata["idempotency_key"]); key != "" {
 		for _, existing := range q.tasks {
-			if existing.Metadata["idempotency_key"] == key {
+			if existing.Metadata["idempotency_key"] == key &&
+				existing.Metadata["parent_session_id"] == metadata["parent_session_id"] {
 				return cloneTask(existing), true, nil
 			}
 		}
@@ -253,6 +260,7 @@ func (q *TaskQueue) addLocked(title, description string, priority TaskPriority, 
 		Tags:               append([]string(nil), tags...),
 		AcceptanceCriteria: append([]string(nil), criteria...),
 		Metadata:           meta,
+		DeliverySessionID:  strings.TrimSpace(meta["parent_session_id"]),
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
@@ -399,6 +407,9 @@ func (q *TaskQueue) Complete(taskID, result string) error {
 	defer q.mu.Unlock()
 
 	return q.updateLocked(taskID, func(t *QueueTask) error {
+		if t.OutcomeKind == OutcomeCancelled {
+			return fmt.Errorf("task %s is cancelled", taskID)
+		}
 		if strings.TrimSpace(result) == "" {
 			return fmt.Errorf("completion requires an observed result")
 		}
@@ -417,6 +428,7 @@ func (q *TaskQueue) Complete(taskID, result string) error {
 		t.AssignedTo, t.LeaseOwner = "", ""
 		t.LeaseExpiresAt, t.LastHeartbeatAt = time.Time{}, time.Time{}
 		t.Verified, t.Verification = true, "operator supplied completion result"
+		t.OutcomeKind = ""
 		return nil
 	})
 }
@@ -427,7 +439,7 @@ func (q *TaskQueue) Fail(taskID, errMsg string, retry bool) error {
 	defer q.mu.Unlock()
 
 	return q.updateLocked(taskID, func(t *QueueTask) error {
-		if t.State == TaskSuspended || t.State == TaskExpired || t.State == TaskDone {
+		if t.State == TaskSuspended || t.State == TaskExpired || t.State == TaskDone || t.OutcomeKind == OutcomeCancelled {
 			return fmt.Errorf("cannot fail task %s in state %s", taskID, t.State)
 		}
 		t.Error, t.AssignedTo = errMsg, ""
@@ -453,7 +465,7 @@ func (q *TaskQueue) Block(taskID, reason string) error {
 	defer q.mu.Unlock()
 
 	return q.updateLocked(taskID, func(t *QueueTask) error {
-		if t.State == TaskSuspended || t.State == TaskExpired || t.State == TaskDone {
+		if t.State == TaskSuspended || t.State == TaskExpired || t.State == TaskDone || t.OutcomeKind == OutcomeCancelled {
 			return fmt.Errorf("cannot block task %s in state %s", taskID, t.State)
 		}
 		t.State, t.BlockReason, t.AssignedTo = TaskBlocked, reason, ""
@@ -472,7 +484,7 @@ func (q *TaskQueue) Unblock(taskID string) error {
 	defer q.mu.Unlock()
 
 	return q.updateLocked(taskID, func(t *QueueTask) error {
-		if t.State != TaskBlocked {
+		if t.State != TaskBlocked || t.OutcomeKind == OutcomeCancelled {
 			return fmt.Errorf("task %s is not blocked", taskID)
 		}
 		for _, op := range t.Operations {
@@ -481,6 +493,7 @@ func (q *TaskQueue) Unblock(taskID string) error {
 			}
 		}
 		t.State, t.BlockReason, t.Error = TaskReady, "", ""
+		t.OutcomeKind = ""
 		t.NextRunAt, t.CompletedAt = time.Time{}, time.Time{}
 		// Explicit intervention invalidates the old claim, but active-time and
 		// slice budgets remain consumed; checkpoints survive.
@@ -609,6 +622,7 @@ func (q *TaskQueue) EnablePersistence(path string) (int, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.persistPath = path
+	q.checkpointBytes = 0
 	q.checkpointLog = make(map[string]bool)
 	q.checkpointSeq = make(map[string]uint64)
 	q.checkpointSnapshot = make(map[string]uint64)
@@ -647,7 +661,7 @@ func (q *TaskQueue) EnablePersistence(path string) (int, error) {
 			maxID = n
 		}
 	}
-	if err := q.replayCheckpointEventsLocked(); err != nil {
+	if err := q.replayCheckpointEventsLocked(state.CheckpointBytes); err != nil {
 		q.persistenceError = err
 		return 0, err
 	}
@@ -738,7 +752,9 @@ func (q *TaskQueue) Persist() error {
 	return q.persistLocked()
 }
 
-func (q *TaskQueue) persistLocked() error {
+func (q *TaskQueue) persistLocked() error { return q.writeSnapshotLocked(false) }
+
+func (q *TaskQueue) writeSnapshotLocked(inline bool) error {
 	if q.persistenceError != nil {
 		return q.persistenceError
 	}
@@ -752,7 +768,7 @@ func (q *TaskQueue) persistLocked() error {
 			continue
 		}
 		cp := *t
-		canElideCheckpoint := q.checkpointLog[t.ID] &&
+		canElideCheckpoint := !inline && q.checkpointLog[t.ID] &&
 			q.checkpointSnapshot[t.ID] != q.checkpointSeq[t.ID] &&
 			q.checkpointAttempt[t.ID] == t.Attempts &&
 			q.checkpointGen[t.ID] == t.ExecutionGeneration
@@ -765,10 +781,15 @@ func (q *TaskQueue) persistLocked() error {
 		return tasks[i].ID < tasks[j].ID
 	})
 
+	committed := q.checkpointBytes
+	if inline {
+		committed = 0
+	}
 	state := persistedTaskQueue{
-		Version: 1,
-		NextID:  q.nextID.Load(),
-		Tasks:   tasks,
+		CheckpointBytes: &committed,
+		Version:         1,
+		NextID:          q.nextID.Load(),
+		Tasks:           tasks,
 	}
 	// Whitespace is not part of the version-1 snapshot contract. Compact JSON
 	// avoids repeatedly expanding embedded checkpoints while holding the lock.
@@ -779,7 +800,16 @@ func (q *TaskQueue) persistLocked() error {
 	if err := os.MkdirAll(filepath.Dir(q.persistPath), 0o700); err != nil {
 		return fmt.Errorf("create autonomy queue store dir: %w", err)
 	}
-	return utils.WriteFileAtomic(q.persistPath, data, 0o600)
+	err = utils.WriteFileAtomic(q.persistPath, data, 0o600)
+	// Directory sync can fail after rename. Do not let a caller roll back
+	// in-memory state and overwrite a prefix that may already be committed.
+	if err != nil {
+		if current, readErr := os.ReadFile(q.persistPath); readErr == nil && bytes.Equal(current, data) {
+			q.persistenceError = fmt.Errorf("snapshot commit uncertain, reopen queue: %w", err)
+			return q.persistenceError
+		}
+	}
+	return err
 }
 
 const checkpointSnapshotInterval = 32
@@ -841,6 +871,10 @@ func (q *TaskQueue) saveCheckpointLocked(taskID string, current *QueueTask, data
 	if q.checkpointGen == nil {
 		q.checkpointGen = make(map[string]int64)
 	}
+	if q.persistenceError != nil {
+		return q.persistenceError
+	}
+	previousBytes := q.checkpointBytes
 	previousLog := q.checkpointLog[taskID]
 	previousSequence := q.checkpointSeq[taskID]
 	previousSnapshot := q.checkpointSnapshot[taskID]
@@ -855,6 +889,7 @@ func (q *TaskQueue) saveCheckpointLocked(taskID string, current *QueueTask, data
 		return nil
 	})
 	if err != nil {
+		q.checkpointBytes = previousBytes
 		q.checkpointLog[taskID] = previousLog
 		q.checkpointSeq[taskID] = previousSequence
 		q.checkpointSnapshot[taskID] = previousSnapshot
@@ -886,11 +921,38 @@ func (q *TaskQueue) appendCheckpointEventLocked(task *QueueTask, data []byte) er
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create checkpoint event dir: %w", err)
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("open checkpoint event log: %w", err)
 	}
-	if _, err := file.Write(append(event, '\n')); err != nil {
+	// The fsynced journal can contain an uncommitted suffix after a
+	// failed snapshot or a crash. Only the published prefix may survive.
+	size, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return fmt.Errorf("stat checkpoint log: %w", err)
+	}
+	if size.Size() < q.checkpointBytes {
+		_ = file.Close()
+		return fmt.Errorf("checkpoint log shorter than committed prefix: %d < %d", size.Size(), q.checkpointBytes)
+	}
+	if size.Size() > q.checkpointBytes {
+		// Before discarding a suffix, verify the disk snapshot still agrees.
+		// A second opener may already have published a newer prefix.
+		raw, readErr := os.ReadFile(q.persistPath)
+		var state struct {
+			CheckpointBytes *int64 `json:"checkpoint_bytes"`
+		}
+		if readErr != nil || json.Unmarshal(raw, &state) != nil || state.CheckpointBytes == nil || *state.CheckpointBytes != q.checkpointBytes {
+			_ = file.Close()
+			return fmt.Errorf("cannot confirm checkpoint prefix, reopen queue")
+		}
+		if err := file.Truncate(q.checkpointBytes); err != nil {
+			_ = file.Close()
+			return fmt.Errorf("discard uncommitted checkpoint tail: %w", err)
+		}
+	}
+	if _, err := file.WriteAt(append(event, '\n'), q.checkpointBytes); err != nil {
 		_ = file.Close()
 		return fmt.Errorf("append checkpoint event: %w", err)
 	}
@@ -901,6 +963,7 @@ func (q *TaskQueue) appendCheckpointEventLocked(task *QueueTask, data []byte) er
 	if err := file.Close(); err != nil {
 		return fmt.Errorf("close checkpoint event log: %w", err)
 	}
+	q.checkpointBytes += int64(len(event)) + 1
 	sequence := q.checkpointSeq[task.ID] + 1
 	q.checkpointSeq[task.ID] = sequence
 	q.checkpointLog[task.ID] = true
@@ -912,20 +975,40 @@ func (q *TaskQueue) appendCheckpointEventLocked(task *QueueTask, data []byte) er
 	return nil
 }
 
-func (q *TaskQueue) replayCheckpointEventsLocked() error {
+func (q *TaskQueue) replayCheckpointEventsLocked(committed *int64) error {
+	if committed != nil {
+		if *committed < 0 {
+			return fmt.Errorf("negative committed checkpoint length")
+		}
+		if *committed == 0 {
+			return nil
+		}
+	}
 	path := q.checkpointEventsPath()
 	if path == "" {
 		return nil
 	}
 	file, err := os.Open(path)
-	if os.IsNotExist(err) {
+	if os.IsNotExist(err) && committed == nil {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("open checkpoint event log: %w", err)
 	}
 	defer file.Close()
-	scanner := bufio.NewScanner(file)
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat checkpoint log: %w", err)
+	}
+	limit := info.Size()
+	if committed != nil {
+		if limit < *committed {
+			return fmt.Errorf("checkpoint log shorter than committed prefix: %d < %d", limit, *committed)
+		}
+		limit = *committed
+	}
+	q.checkpointBytes = limit
+	scanner := bufio.NewScanner(io.LimitReader(file, limit))
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for scanner.Scan() {
 		var event checkpointEvent
@@ -955,63 +1038,6 @@ func (q *TaskQueue) replayCheckpointEventsLocked() error {
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("read checkpoint event log: %w", err)
 	}
-	return nil
-}
-
-func (q *TaskQueue) rewriteCheckpointEventsLocked() error {
-	path := q.checkpointEventsPath()
-	if path == "" {
-		return nil
-	}
-	var encoded bytes.Buffer
-	nextLog := make(map[string]bool)
-	nextSeq := make(map[string]uint64)
-	nextSnapshot := make(map[string]uint64)
-	nextAttempt := make(map[string]int)
-	nextGen := make(map[string]int64)
-	for _, task := range q.tasks {
-		if task == nil || !q.checkpointLog[task.ID] || len(task.Checkpoint) == 0 {
-			continue
-		}
-		data, err := encodeCheckpointEvent(task.Checkpoint)
-		if err != nil {
-			return fmt.Errorf("compress checkpoint snapshot: %w", err)
-		}
-		line, err := json.Marshal(checkpointEvent{
-			TaskID:     task.ID,
-			Attempt:    task.Attempts,
-			Generation: task.ExecutionGeneration,
-			Sequence:   1,
-			Data:       data,
-		})
-		if err != nil {
-			return fmt.Errorf("marshal checkpoint snapshot: %w", err)
-		}
-		encoded.Write(line)
-		encoded.WriteByte('\n')
-		nextLog[task.ID] = true
-		nextSeq[task.ID] = 1
-		nextSnapshot[task.ID] = 1
-		nextAttempt[task.ID] = task.Attempts
-		nextGen[task.ID] = task.ExecutionGeneration
-	}
-	if encoded.Len() == 0 {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove checkpoint event log: %w", err)
-		}
-	} else {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return fmt.Errorf("create checkpoint event dir: %w", err)
-		}
-		if err := os.WriteFile(path, encoded.Bytes(), 0o600); err != nil {
-			return fmt.Errorf("rewrite checkpoint event log: %w", err)
-		}
-	}
-	q.checkpointLog = nextLog
-	q.checkpointSeq = nextSeq
-	q.checkpointSnapshot = nextSnapshot
-	q.checkpointAttempt = nextAttempt
-	q.checkpointGen = nextGen
 	return nil
 }
 
